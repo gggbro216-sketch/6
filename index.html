@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Калькулятор</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #14161a; color: #fff;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif; overscroll-behavior: none; }
+  #app { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+  #display { flex: 0 0 auto; padding: 24px 16px; text-align: right; background: #1d2026; }
+  #expr { font-size: 20px; color: #8b93a1; min-height: 24px; overflow-x: auto; white-space: nowrap; }
+  #result { font-size: 40px; font-weight: 600; min-height: 48px; margin-top: 6px; overflow-x: auto; white-space: nowrap;
+    font-variant-numeric: tabular-nums; }
+  #keys { flex: 1 1 auto; display: grid; grid-template-columns: repeat(4, 1fr);
+    grid-auto-rows: 1fr; gap: 8px; padding: 10px; }
+  button { font-size: 24px; border: 0; border-radius: 14px; background: #2a2f38; color: #fff;
+    cursor: pointer; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+  button:active { background: #3a4150; }
+  .op { background: #3a4356; }
+  .eq { background: #ff7a30; color: #14161a; }
+  .eq:active { background: #ff9457; }
+  .clr { background: #4c3038; }
+  #status { position: fixed; bottom: 6px; left: 0; right: 0; text-align: center; font-size: 11px; color: #555; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="display">
+    <div id="expr"></div>
+    <div id="result">0</div>
+  </div>
+  <div id="keys">
+    <button class="clr" data-k="C">C</button>
+    <button class="op" data-k="(">(</button>
+    <button class="op" data-k=")">)</button>
+    <button class="op" data-k="/">÷</button>
+    <button data-k="7">7</button><button data-k="8">8</button><button data-k="9">9</button>
+    <button class="op" data-k="*">×</button>
+    <button data-k="4">4</button><button data-k="5">5</button><button data-k="6">6</button>
+    <button class="op" data-k="-">−</button>
+    <button data-k="1">1</button><button data-k="2">2</button><button data-k="3">3</button>
+    <button class="op" data-k="+">+</button>
+    <button data-k="0">0</button><button data-k=".">.</button>
+    <button data-k="del">⌫</button>
+    <button class="eq" data-k="=">=</button>
+  </div>
+</div>
+<div id="status"></div>
+<script>
+  // Ядро — C++ в WebAssembly (wasm/calc.js + calc.wasm). Fallback — JS-парсер с той же грамматикой.
+  const exprEl = document.getElementById('expr');
+  const resEl = document.getElementById('result');
+  const statusEl = document.getElementById('status');
+  let expr = '';
+  let wasmEval = null;
+
+  function render() { exprEl.textContent = expr || '0'; }
+  function showResult(v) { resEl.textContent = v; }
+
+  // --- JS fallback (та же грамматика, что в C++) ---
+  function jsEval(src) {
+    let pos = 0;
+    const n = src.length;
+    function ws(){ while(pos<n && /\s/.test(src[pos])) pos++; }
+    function peek(){ ws(); return pos<n ? src[pos] : null; }
+    function expr_(){
+      let v = term();
+      for(;;){ const c=peek(); if(c!=='+'&&c!=='-')break; pos++; const r=term(); v = c==='+'?v+r:v-r; }
+      return v;
+    }
+    function term(){
+      let v = factor();
+      for(;;){ const c=peek(); if(c!=='*'&&c!=='/')break; pos++; const r=factor();
+        if(c==='/'){ if(r===0) throw new Error('division by zero'); v/=r; } else v*=r; }
+      return v;
+    }
+    function factor(){
+      const c=peek();
+      if(c==='+'||c==='-'){ pos++; const v=factor(); return c==='-'?-v:v; }
+      return primary();
+    }
+    function primary(){
+      const c=peek();
+      if(c==='('){ pos++; const v=expr_(); if(peek()!==')') throw new Error('missing )'); pos++; return v; }
+      if(c!==null && (/\d/.test(c)||c==='.')){
+        const s=pos; let dot=false;
+        while(pos<n){ const ch=src[pos];
+          if(/\d/.test(ch)) pos++;
+          else if(ch==='.' && !dot){ dot=true; pos++; }
+          else break; }
+        return parseFloat(src.slice(s,pos));
+      }
+      throw new Error('unexpected character');
+    }
+    if(!src.trim()) throw new Error('empty');
+    const v = expr_(); ws();
+    if(pos!==n) throw new Error('unexpected character');
+    return v;
+  }
+
+  function format(v) {
+    if (Math.abs(v - Math.round(v)) < 1e-12 && Math.abs(v) < 1e15) return String(Math.round(v));
+    return String(Number(v.toPrecision(12)));
+  }
+
+  function evaluate() {
+    if (!expr) return;
+    try {
+      const v = wasmEval ? wasmEval(expr) : jsEval(expr);
+      if (typeof v === 'string' && v.startsWith('error')) { showResult(v); return; }
+      const r = format(v);
+      showResult(r);
+      expr = r;
+    } catch (e) { showResult('error: ' + e.message); }
+  }
+
+  // --- загрузка C++ ядра из WebAssembly ---
+  async function loadWasm() {
+    try {
+      const mod = await import('./wasm/calc.js');
+      const inst = await mod.default();
+      wasmEval = (s) => inst.evaluate(s);
+      statusEl.textContent = 'C++ (WebAssembly)';
+    } catch (e) {
+      console.warn('WASM недоступен, JS fallback:', e);
+      statusEl.textContent = '';
+    }
+  }
+  loadWasm();
+
+  document.querySelectorAll('#keys button').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const k = btn.dataset.k;
+      if (k === 'C') { expr = ''; showResult('0'); render(); return; }
+      if (k === 'del') { expr = expr.slice(0, -1); render(); return; }
+      if (k === '=') { evaluate(); render(); return; }
+      expr += k; render();
+    });
+  });
+  render();
+</script>
+</body>
+</html>
